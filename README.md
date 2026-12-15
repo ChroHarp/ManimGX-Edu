@@ -78,6 +78,22 @@ manimgx inspect <scene_file.py>
 
 ---
 
+## 分享用獨立 Skill 包（Edge-TTS 版）
+
+如果你想讓其他人**免設定直接產出教學動畫影片**（含 `manimgx_tw_helper.py` 與 Edge-TTS 旁白自動同步，不含個人 Colab 聲線流程），本倉庫已打包好獨立的 Skill：[skill-package/manimgx-math-video.zip](skill-package/manimgx-math-video.zip)。
+
+### 一鍵安裝提示詞（給其他使用者複製貼給 Agent）
+
+```text
+請幫我安裝並設定「manimgx-math-video」數學教學動畫製作環境與 Agent Skill，步驟如下：
+1. 下載 Skill 包：從 https://github.com/ChroHarp/ManimGX-Edu/raw/main/skill-package/manimgx-math-video.zip 下載並解壓縮到目前專案的 `.agents/skills/manimgx-math-video/`（如果目前沒有開啟專案，則安裝到全域 `~/.gemini/config/skills/manimgx-math-video/` 或 `~/.claude/skills/manimgx-math-video/`）。
+2. 建立 Python 環境：檢查本機是否有 Python 3.10+（或 `uv`）；若有，請安裝 `manimgx`、`edge-tts`、`ty`（優先使用虛擬環境或使用者既有環境）。
+3. 驗證安裝：執行 `ty check` 與 `manimgx inspect` 測試 `examples/example_2d_geometry.py`，確認 Edge-TTS 配音與分鏡檢查都能正常跑通，測試完畢後清理產生的 `.storyboard.png` 暫存檔。
+4. 完成後回報 Skill 安裝路徑、套件版本，並告訴我可以開始下達什麼樣的影片製作指令。
+```
+
+---
+
 ## 雲端備份與儲存管理（方案 B）
 
 本專案將**程式碼庫**與**媒體成品**徹底解耦：
