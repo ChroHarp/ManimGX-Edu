@@ -22,7 +22,10 @@ description: 指導 ManimGX (Rust + wgpu 核心，相容 Manim CE API) 幾何與
 1. **撰寫腳本 (Author)**：
    * 統一匯入 `import manimgx as m`（或繼承專案根目錄 `manimgx_tw_helper.py` 中的 `TWScene` / `TWThreeDScene`）。
    * **禁止使用** `import manim` 或 `config.no_latex_cleanup = True`（ManimGX 內建 Typst 數學排版與原生 x264 編碼，無 LaTeX 暫存鎖定問題）。
-   * 旁白與字幕依實際語音長度同步，不手動猜測起訖秒數。可使用 `self.say()`；但它會延長傳入動畫的時間，若因此拖慢動作，改用 `ArcDegree/narration_scene.py` 的分鏡起訖模式：語音與正常速度動畫同時開始，只在分鏡末端補上尚餘的語音時間。前期音軌使用 Edge-TTS；上片階段才換成 Colab 轉換結果。
+   * **旁白與動畫同步鐵則（嚴禁放慢動畫）**：當旁白長度超過動畫時，**不要把動畫放慢，一律透過在分鏡末端補 `self.wait(remaining)` 延遲來對齊時間。**
+     * **嚴禁**把正常速度的幾何動畫直接傳入 `self.say(text, anim1, anim2)`，因為 `self.say()` 會自動拉長傳入動畫的 `run_time` 去配合語音長度，導致整段動作變成慢動作。
+     * **標準寫法**（參考 `ArcDegree/narration_scene.py`）：先取得快取語音與實際長度 `duration` $\to$ `self.add_sound(sound)` 與 `self.add_subcaption(text, duration=duration)` $\to$ 正常速度執行 `self.play(*anims, run_time=正常秒數)` $\to$ 最後判斷 `if audio_end > self.time: self.wait(audio_end - self.time)`。
+     * 前期音軌使用 Edge-TTS；上片階段才換成 Colab 轉換結果。
 2. **靜態型別檢查 (Type Check)**：
    * 執行 `ty check <scene_file.py>`。
    * 必須確保 **0 錯誤 (`All checks passed!`)**，在 0.1 秒內排除未定義變數、拼錯的關鍵字參數或 `.animate` 鏈型別錯誤。
@@ -94,7 +97,8 @@ description: 指導 ManimGX (Rust + wgpu 核心，相容 Manim CE API) 幾何與
 
 ### 2.1 測試階段：原生 `YunJheVoice` 語音引擎與快取機制
 * **TTS 引擎**：採用 `manimgx_tw_helper.py` 中的 `YunJheVoice`（底層串接微軟神經網絡語音 `edge-tts`，預設台灣男聲 **`zh-TW-YunJheNeural`**，語速預設 `+15%`）。
-* **自動雜湊快取**：ManimGX 會自動將 `self.say()` 合成的音檔與單詞時間軸儲存在場景檔案旁的 `voice/` 目錄下。只要台詞未改動，重複渲染時完全離線零延遲讀取。
+* **自動雜湊快取**：ManimGX 會透過 `m.voices.cached(voice, text)` 將合成的音檔與單詞時間軸儲存在場景檔案旁的 `voice/` 目錄下。只要台詞未改動，重複渲染時完全離線零延遲讀取。
+* **關鍵防坑（禁止 `self.say(text, anim)` 拉長動畫）**：需要同步播放音軌與幾何動畫時，請先 `self.add_sound(...)` 開始播放語音，再用正常 `run_time` 呼叫 `self.play(...)`，最後以 `self.wait(max(0, audio_end - self.time))` 補足剩餘秒數，**絕對不要讓旁白把動畫拖慢**。
 
 ### 確認上片後的專屬聲線
 

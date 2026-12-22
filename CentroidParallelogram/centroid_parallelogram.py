@@ -27,7 +27,59 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import manimgx as m
 import numpy as np
-from manimgx_tw_helper import CHINESE_FONT
+import asyncio
+from dataclasses import dataclass
+
+import edge_tts
+from manimgx_tw_helper import (
+    CHINESE_FONT,
+    YunJheVoice,
+    _estimate_chinese_words,
+    fix_tw_heteronyms,
+)
+
+
+def _fix_letter_pronunciation(text: str) -> str:
+    """僅於送入 Edge-TTS 時校正單獨英文字母 A / C 的發音，不影響畫面與 .srt 字幕。"""
+    import re
+
+    out = re.sub(r"(?<![A-Za-z])A(?![A-Za-z])", "欸", text)
+    out = re.sub(r"(?<![A-Za-z])C(?![A-Za-z])", "西", out)
+    return out
+
+
+@dataclass(frozen=True)
+class _RobustYunJheVoice(YunJheVoice):
+    """對 Edge-TTS 加上較寬鬆的重試與退避，降低連續合成時的偶發 NoAudioReceived。"""
+
+    def __call__(self, text: str) -> m.Speech:
+        spoken_text = fix_tw_heteronyms(text) if self.apply_heteronym_fix else text
+
+        async def _synth() -> bytes:
+            last_err: Exception | None = None
+            for attempt in range(1, 31):
+                try:
+                    comm = edge_tts.Communicate(
+                        spoken_text,
+                        voice=self.voice_id,
+                        rate=self.rate,
+                        pitch=self.pitch,
+                    )
+                    chunks: list[bytes] = []
+                    async for chunk in comm.stream():
+                        if chunk.get("type") == "audio" and "data" in chunk:
+                            chunks.append(chunk["data"])
+                    if chunks:
+                        return b"".join(chunks)
+                except Exception as exc:
+                    last_err = exc
+                await asyncio.sleep(0.5 if attempt < 10 else 1.0)
+            raise RuntimeError(f"Edge-TTS 合成失敗 ({text!r}): {last_err}")
+
+        mp3_bytes = asyncio.run(_synth())
+        temp_sound = m.Sound(mp3_bytes)
+        words = _estimate_chinese_words(text, temp_sound.samples)
+        return m.Speech(mp3_bytes, text=text, words=words)
 
 # ── 明亮主題配色 ──
 BG_COLOR = "#F8FAFC"          # 明亮紙白背景
@@ -233,19 +285,52 @@ def _halo_label(tex: str, font_size: float, color: str) -> m.VGroup:
 class CentroidParallelogram(m.Scene):
     """三角形重心與 2:1 中線分割比例（平行線網格證明）."""
 
+    voice = _RobustYunJheVoice(rate="+15%")
+
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         self.camera.background_color = BG_COLOR
         self._current_caption: m.VGroup | None = None
 
-    def _swap_caption(self, new_cap: m.VGroup, *anims: m.Animation, run_time: float = 0.55) -> None:
-        """平滑切換底部字幕膠囊，可同時播放其他幾何動畫。"""
-        all_anims: list[m.Animation] = list(anims)
+    def _say_caption(
+        self,
+        spoken: str,
+        new_cap: m.VGroup,
+        *anims: m.Animation,
+        run_time: float = 0.55,
+    ) -> None:
+        """語音與正常速度動畫同時開始，只在分鏡末端補上尚餘語音時間（絕不放慢動畫）。"""
+        from pathlib import Path
+
+        cache_dir = Path(__file__).resolve().parent / "voice"
+        assert self.voice is not None
+        tts_text = _fix_letter_pronunciation(spoken)
+        speech = m.voices.cached(self.voice, tts_text, cache_dir)
+        audio_end = self.time + speech.duration
+        self.add_sound(speech)
+        self.add_subcaption(spoken, duration=speech.duration)
+
+        cap_anims: list[m.Animation] = [
+            m.FadeIn(new_cap, shift=m.UP * 0.08, run_time=0.35)
+        ]
         if self._current_caption is not None:
-            all_anims.append(m.FadeOut(self._current_caption, shift=m.DOWN * 0.08))
-        all_anims.append(m.FadeIn(new_cap, shift=m.UP * 0.08))
+            cap_anims.append(
+                m.FadeOut(self._current_caption, shift=m.DOWN * 0.08, run_time=0.35)
+            )
         self._current_caption = new_cap
-        self.play(*all_anims, run_time=run_time)
+
+        if anims:
+            self.play(
+                m.AnimationGroup(*anims, run_time=run_time),
+                *cap_anims,
+                run_time=run_time,
+            )
+        else:
+            self.play(*cap_anims, run_time=0.35)
+
+        remaining = audio_end - self.time
+        if remaining > 0.0:
+            self.wait(remaining)
 
     def construct(self) -> None:
         # ── 基礎幾何座標（依 PPTX 原比例，置中略偏上以預留字幕安全空間）──
@@ -292,8 +377,11 @@ class CentroidParallelogram(m.Scene):
         labels_abc = m.VGroup(lbl_A, lbl_B, lbl_C)
 
         cap = _make_caption_pill("給定任意三角形", ("math", "ABC"))
-        self._swap_caption(cap, m.Create(tri_abc), m.FadeIn(labels_abc), run_time=1.1)
-        self.wait(1.3)
+        self._say_caption(
+            "給定任意三角形 A B C。",
+            cap, m.Create(tri_abc), m.FadeIn(labels_abc), run_time=1.1,
+        )
+        self.wait(0.35)
 
         # ── 步驟 2–3：第一組平行線（平行中線 AM_a，海洋藍）──
         dot_Ma = m.Dot(Ma, radius=0.065, color=FAM_A_COLOR)
@@ -303,12 +391,18 @@ class CentroidParallelogram(m.Scene):
         fam_a = m.VGroup(line_a_A, line_a_B, line_a_C)
 
         cap = _make_caption_pill("過頂點", ("math", "A"), "與對邊", ("math", "BC"), "中點作中線並延伸")
-        self._swap_caption(cap, m.FadeIn(dot_Ma), m.Create(line_a_A), run_time=1.0)
-        self.wait(1.2)
+        self._say_caption(
+            "首先，過頂點 A 與對邊 B C 的中點作中線，並延伸成直線。",
+            cap, m.FadeIn(dot_Ma), m.Create(line_a_A), run_time=1.0,
+        )
+        self.wait(0.30)
 
         cap = _make_caption_pill("再分別過", ("math", r"B, C"), "作出與此中線平行的直線")
-        self._swap_caption(cap, m.Create(line_a_B), m.Create(line_a_C), run_time=1.1)
-        self.wait(1.4)
+        self._say_caption(
+            "接著分別過 B、C 兩點，作出與這條中線平行的直線。",
+            cap, m.Create(line_a_B), m.Create(line_a_C), run_time=1.1,
+        )
+        self.wait(0.35)
 
         # ── 步驟 4–5：第二組平行線（平行中線 BM_b，翡翠綠），先淡化藍線 ──
         dot_Mb = m.Dot(Mb, radius=0.065, color=FAM_B_COLOR)
@@ -318,7 +412,8 @@ class CentroidParallelogram(m.Scene):
         fam_b = m.VGroup(line_b_B, line_b_A, line_b_C)
 
         cap = _make_caption_pill("同理，過頂點", ("math", "B"), "與對邊", ("math", "AC"), "中點作中線並延伸")
-        self._swap_caption(
+        self._say_caption(
+            "同理，過頂點 B 與對邊 A C 的中點作中線並延伸。",
             cap,
             fam_a.animate.set_stroke(opacity=0.22),
             dot_Ma.animate.set_opacity(0.30),
@@ -326,11 +421,14 @@ class CentroidParallelogram(m.Scene):
             m.Create(line_b_B),
             run_time=1.0,
         )
-        self.wait(1.2)
+        self.wait(0.30)
 
         cap = _make_caption_pill("分別過", ("math", r"A, C"), "作出與此中線平行的直線")
-        self._swap_caption(cap, m.Create(line_b_A), m.Create(line_b_C), run_time=1.1)
-        self.wait(1.3)
+        self._say_caption(
+            "再分別過 A、C 兩點，作出與這條中線平行的直線。",
+            cap, m.Create(line_b_A), m.Create(line_b_C), run_time=1.1,
+        )
+        self.wait(0.35)
 
         # ── 步驟 5.5（0:11 重點拍）：呈現兩組平行線構成的全等平行四邊形網格，並說明三中線共點於 G ──
         dot_G = m.Dot(G, radius=0.078, color=CENTROID_GREEN)
@@ -347,7 +445,8 @@ class CentroidParallelogram(m.Scene):
             up.set_stroke(GRID_PARA_STROKE, width=1.8, opacity=0.75)
 
         cap = _make_caption_pill("這兩組平行線構成全等的平行四邊形網格，兩中線交於", ("math", "G"))
-        self._swap_caption(
+        self._say_caption(
+            "這兩組平行線構成全等的平行四邊形網格，兩條中線交於 G 點。",
             cap,
             fam_a.animate.set_stroke(opacity=0.45),
             fam_b.animate.set_stroke(opacity=0.45),
@@ -356,7 +455,7 @@ class CentroidParallelogram(m.Scene):
             m.FadeIn(lbl_G),
             run_time=1.2,
         )
-        self.wait(2.0)
+        self.wait(0.45)
 
         # ── 步驟 6–7：第三組平行線（平行中線 CM_c，琥珀橘）──
         dot_Mc = m.Dot(Mc, radius=0.065, color=FAM_C_COLOR)
@@ -366,7 +465,8 @@ class CentroidParallelogram(m.Scene):
         fam_c = m.VGroup(line_c_C, line_c_A, line_c_B)
 
         cap = _make_caption_pill("在全等平行四邊形網格中，過", ("math", "C"), "的對角線恰好通過交點", ("math", "G"), "與", ("math", "AB"), "中點")
-        self._swap_caption(
+        self._say_caption(
+            "在全等平行四邊形網格中，過 C 點的對角線恰好會通過交點 G 與 A B 的中點。",
             cap,
             fam_a.animate.set_stroke(opacity=0.22),
             fam_b.animate.set_stroke(opacity=0.22),
@@ -376,11 +476,14 @@ class CentroidParallelogram(m.Scene):
             m.Create(line_c_C),
             run_time=1.2,
         )
-        self.wait(1.8)
+        self.wait(0.40)
 
         cap = _make_caption_pill("三條中線共點於重心", ("math", "G"), "；再過", ("math", r"A, B"), "作與其平行的直線")
-        self._swap_caption(cap, m.Create(line_c_A), m.Create(line_c_B), run_time=1.1)
-        self.wait(1.4)
+        self._say_caption(
+            "因此三條中線共點於重心 G。再分別過 A、B 兩點，作出與它平行的直線。",
+            cap, m.Create(line_c_A), m.Create(line_c_B), run_time=1.1,
+        )
+        self.wait(0.35)
 
         # ── 步驟 8–9：顯示三組平行線將平行四邊形網格切割成黃、藍兩組全等三角形 ──
         all_grid = m.VGroup(fam_a, fam_b, fam_c)
@@ -409,7 +512,8 @@ class CentroidParallelogram(m.Scene):
         inner_tiles = m.VGroup(y_tri_c, b_tri_c, y_tri_b, b_tri_b, y_tri_a, b_tri_a)
 
         cap = _make_caption_pill("所有平行線將網格分割成黃色與藍色兩組全等三角形")
-        self._swap_caption(
+        self._say_caption(
+            "所有平行線將網格分割成黃色與藍色兩組全等三角形。",
             cap,
             m.FadeOut(unit_paras),
             fam_c.animate.set_stroke(opacity=0.22),
@@ -417,16 +521,17 @@ class CentroidParallelogram(m.Scene):
             m.LaggedStart(*[m.FadeIn(t) for t in yellow_tris], lag_ratio=0.10),
             run_time=1.2,
         )
-        self.wait(1.4)
+        self.wait(0.35)
 
         cap = _make_caption_pill("每個黃色三角形與每個藍色三角形皆全等，面積相同")
-        self._swap_caption(
+        self._say_caption(
+            "每個黃色三角形與每個藍色三角形都彼此全等，面積相同。",
             cap,
             yellow_tris.animate.set_fill(opacity=0.38).set_stroke(opacity=0.65),
             m.LaggedStart(*[m.FadeIn(t) for t in blue_tris], lag_ratio=0.10),
             run_time=1.2,
         )
-        self.wait(1.6)
+        self.wait(0.40)
 
         # ── 步驟 10–15（0:30 重點拍）：保留三個平行四邊形，指出皆由等面積黃藍三角形組成，推出三小三角形等面積 ──
         lbl_D1_p1 = _halo_label("D_1", 23, PARA1_STROKE).next_to(Dc, m.UL, buff=0.08)
@@ -450,26 +555,20 @@ class CentroidParallelogram(m.Scene):
         )
 
         cap = _make_caption_pill("三個平行四邊形皆由兩個全等三角形組成，因此面積相等")
-        self._swap_caption(
+        self._say_caption(
+            "這三個平行四邊形，各自都由一個黃色與一個藍色全等三角形組成，因此面積相等。",
             cap,
             m.FadeOut(outer_tiles),
             all_grid.animate.set_stroke(opacity=0.14),
-            inner_tiles.animate.set_fill(opacity=0.42).set_stroke(opacity=0.55),
-            m.LaggedStart(
-                m.Create(para_c),
-                m.Create(para_b),
-                m.Create(para_a),
-                lag_ratio=0.15,
+            inner_tiles.animate.set_fill(opacity=0.15).set_stroke(opacity=0.28),
+            m.Succession(
+                m.AnimationGroup(m.Create(para_c), m.FadeIn(lbl_D1_p1), dot_Mc.animate.set_opacity(1.0), run_time=0.65),
+                m.AnimationGroup(m.Create(para_b), m.FadeIn(lbl_D2_p1), dot_Mb.animate.set_opacity(1.0), run_time=0.65),
+                m.AnimationGroup(m.Create(para_a), m.FadeIn(lbl_D3_p1), dot_Ma.animate.set_opacity(1.0), run_time=0.65),
             ),
-            m.FadeIn(lbl_D1_p1),
-            m.FadeIn(lbl_D2_p1),
-            m.FadeIn(lbl_D3_p1),
-            dot_Mc.animate.set_opacity(1.0),
-            dot_Mb.animate.set_opacity(1.0),
-            dot_Ma.animate.set_opacity(1.0),
-            run_time=1.3,
+            run_time=2.5,
         )
-        self.wait(2.1)
+        self.wait(0.45)
 
         # 對角線 AB、AC、BC 各將三個等面積平行四邊形平分 → △ABG = △ACG = △BCG
         sub_abg = m.Polygon(A, B, G, fill_color=PARA1_FILL, fill_opacity=0.38, stroke_color=PARA1_STROKE, stroke_width=2.6)
@@ -487,7 +586,8 @@ class CentroidParallelogram(m.Scene):
             ("math", r"\triangle ABG = \triangle ACG = \triangle BCG"),
             "（面積相等）",
         )
-        self._swap_caption(
+        self._say_caption(
+            "各條對角線會平分平行四邊形，所以三角形 A B G、A C G 與 B C G 的面積完全相等。",
             cap,
             inner_tiles.animate.set_fill(opacity=0.14).set_stroke(opacity=0.25),
             para_c.animate.set_stroke(opacity=0.45),
@@ -496,7 +596,7 @@ class CentroidParallelogram(m.Scene):
             m.FadeIn(sub_tris),
             run_time=1.2,
         )
-        self.wait(2.2)
+        self.wait(0.45)
 
         # 收合等面積著色，切入中線分割比例證明
         self.play(
@@ -525,7 +625,8 @@ class CentroidParallelogram(m.Scene):
         )
 
         cap = _make_caption_pill("接著證明重心", ("math", "G"), "將每條中線分成", ("math", "2:1"))
-        self._swap_caption(
+        self._say_caption(
+            "接下來證明，重心 G 會將每條中線分成二比一。",
             cap,
             m.FadeOut(header1, shift=m.UP * 0.10),
             m.FadeIn(header2, shift=m.DOWN * 0.10),
@@ -534,7 +635,7 @@ class CentroidParallelogram(m.Scene):
             medians.animate.set_stroke(opacity=0.35),
             run_time=1.1,
         )
-        self.wait(1.3)
+        self.wait(0.35)
 
         # 重新計算左移後的座標
         G_s = G + shift_left
@@ -594,7 +695,8 @@ class CentroidParallelogram(m.Scene):
             "與",
             ("math", "GD_2CD_3"),
         )
-        self._swap_caption(
+        self._say_caption(
+            "觀察這兩個相鄰的平行四邊形，D1 A G B 與 G D2 C D3。",
             cap,
             m.FadeIn(p_left),
             m.FadeIn(p_right),
@@ -605,7 +707,7 @@ class CentroidParallelogram(m.Scene):
             m.FadeIn(panel_frame, shift=m.LEFT * 0.15),
             run_time=1.1,
         )
-        self.wait(1.7)
+        self.wait(0.40)
 
         # ── Slide 18–20：共線且等長的 D_1 G = GC（粉紅強調 + 單刻痕）──
         seg_D1G = m.Line(Dc_s, G_s, color=EQUAL_PINK, stroke_width=5.2)
@@ -620,7 +722,8 @@ class CentroidParallelogram(m.Scene):
         step1_txt.move_to(np.array([4.10, 0.72, 0.0]))
 
         cap = _make_caption_pill("在平行線網格中，", ("math", r"\overline{D_1 G}"), "與", ("math", r"\overline{GC}"), "共線且等長")
-        self._swap_caption(
+        self._say_caption(
+            "在平行線網格中，線段 D1 G 與線段 G C 共線而且等長。",
             cap,
             m.Create(seg_D1G),
             m.Create(seg_GC),
@@ -629,7 +732,7 @@ class CentroidParallelogram(m.Scene):
             m.FadeIn(step1_txt, shift=m.UP * 0.08),
             run_time=1.2,
         )
-        self.wait(1.8)
+        self.wait(0.40)
 
         # ── Slide 21–22：對角線互相平分 D_1 M = MG ──
         diag_AB_s = m.Line(A_s, B_s, color=PARA1_STROKE, stroke_width=3.2)
@@ -648,7 +751,8 @@ class CentroidParallelogram(m.Scene):
             "的對角線互相平分於",
             ("math", "M"),
         )
-        self._swap_caption(
+        self._say_caption(
+            "而平行四邊形 D1 A G B 的對角線，會互相平分於 M 點。",
             cap,
             p_right.animate.set_fill(opacity=0.06).set_stroke(opacity=0.22),
             lbl_Db.animate.set_opacity(0.35),
@@ -659,7 +763,7 @@ class CentroidParallelogram(m.Scene):
             m.FadeIn(step2_txt, shift=m.UP * 0.08),
             run_time=1.2,
         )
-        self.wait(1.9)
+        self.wait(0.40)
 
         # ── Slide 23：突顯 CG : GM = 2 : 1 ──
         seg_GM = m.Line(Mc_s, G_s, color=RATIO_SHORT, stroke_width=7.0)
@@ -684,7 +788,8 @@ class CentroidParallelogram(m.Scene):
             "因此",
             ("math", r"\overline{CG} : \overline{GM} = 2 : 1"),
         )
-        self._swap_caption(
+        self._say_caption(
+            "因此，線段 C G 比線段 G M，等於二比一。",
             cap,
             p_left.animate.set_fill(opacity=0.08).set_stroke(opacity=0.22),
             m.FadeOut(seg_D1G),
@@ -701,7 +806,7 @@ class CentroidParallelogram(m.Scene):
             m.FadeIn(step3_grp, scale=0.94),
             run_time=1.3,
         )
-        self.wait(2.2)
+        self.wait(0.50)
 
         # ── 結論推廣：三條中線以不同顏色標示，2 的那段加粗並以三等分標記呈現（不標數字）──
         med_a_2 = m.Line(A_s, G_s, color=FAM_A_COLOR, stroke_width=6.4)
@@ -711,12 +816,13 @@ class CentroidParallelogram(m.Scene):
         med_c_2 = m.Line(C_s, G_s, color=FAM_C_COLOR, stroke_width=6.4)
         med_c_1 = m.Line(G_s, Mc_s, color=FAM_C_COLOR, stroke_width=2.6)
 
-        # 三等分標記：在每條中線的 1/3 處放一個分點，並在三等分段各自的中點畫上等長刻痕
+        # 三等分標記：三條中線各自使用不同刻痕數量（1 撇 / 2 撇 / 3 撇），避免誤以為九段等長
         def _trisection_marks(
             v: np.ndarray,
             g: np.ndarray,
             mid: np.ndarray,
             color: str,
+            tick_count: int,
         ) -> m.VGroup:
             p_third = (v + g) * 0.5  # 頂點到 G 的中點（即整條中線的 1/3 處）
             div_dot = m.Dot(
@@ -727,15 +833,15 @@ class CentroidParallelogram(m.Scene):
                 stroke_color=color,
                 stroke_width=2.4,
             )
-            t1 = _tick_mark(v, p_third, count=1, size=0.11, color=color, stroke_width=2.5)
-            t2 = _tick_mark(p_third, g, count=1, size=0.11, color=color, stroke_width=2.5)
-            t3 = _tick_mark(g, mid, count=1, size=0.11, color=color, stroke_width=2.5)
+            t1 = _tick_mark(v, p_third, count=tick_count, size=0.11, spacing=0.065, color=color, stroke_width=2.4)
+            t2 = _tick_mark(p_third, g, count=tick_count, size=0.11, spacing=0.065, color=color, stroke_width=2.4)
+            t3 = _tick_mark(g, mid, count=tick_count, size=0.11, spacing=0.065, color=color, stroke_width=2.4)
             return m.VGroup(t1, t2, t3, div_dot)
 
         trisect_marks = m.VGroup(
-            _trisection_marks(A_s, G_s, Ma_s, FAM_A_COLOR),
-            _trisection_marks(B_s, G_s, Mb_s, FAM_B_COLOR),
-            _trisection_marks(C_s, G_s, Mc_s, FAM_C_COLOR),
+            _trisection_marks(A_s, G_s, Ma_s, FAM_A_COLOR, tick_count=1),
+            _trisection_marks(B_s, G_s, Mb_s, FAM_B_COLOR, tick_count=2),
+            _trisection_marks(C_s, G_s, Mc_s, FAM_C_COLOR, tick_count=3),
         )
 
         final_eq = m.MathTex(
@@ -772,7 +878,8 @@ class CentroidParallelogram(m.Scene):
         lbl_Mc_new = _halo_label("M_c", 21, TEXT_DARK).next_to(Mc_s, m.UL, buff=0.09)
 
         cap = _make_caption_pill("同理，三角形重心將三條中線皆分成", ("math", "2:1"))
-        self._swap_caption(
+        self._say_caption(
+            "同理，三角形的重心，會將三條中線都依頂點到中點分成二比一。",
             cap,
             m.FadeOut(p_left),
             m.FadeOut(p_right),
@@ -806,4 +913,4 @@ class CentroidParallelogram(m.Scene):
             m.FadeIn(final_sub),
             run_time=1.3,
         )
-        self.wait(2.8)
+        self.wait(1.2)
